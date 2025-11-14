@@ -43,3 +43,15 @@ Route::prefix('/stream/control')->group(function () {
     Route::get('/stream/control/highlight', [StreamControlController::class, 'highlight'])
         ->name('stream.control.highlight');
 });
+
+
+Route::get('/env-debug', function () {
+
+    return [
+        'cwd' => getcwd(),
+        'work_dir_config' => config('stream.linux.work_dir'),
+        'script_config' => config('stream.linux.script'),
+    ];
+});
+
+

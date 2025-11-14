@@ -3,66 +3,92 @@
 namespace App\Http\Controllers;
 
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Response;
 
 class StreamControlController extends Controller
 {
-    /**
-     * Configuration paths for the MediaMTX + FFmpeg process.
-     */
-    private $workDir   = '/home/code/Documents/mediamtx_v1.15.3_linux_amd64';
-    private $script    = '/home/code/Documents/mediamtx_v1.15.3_linux_amd64/transcode.sh';
-    private $logFile   = '/tmp/ffmpeg_stream.log';
-    private $debugFile = '/tmp/laravel_exec_debug.log';
-    private $pidFile   = '/tmp/ffmpeg_pid.txt';
+    private $os;
+    private $isWindows;
+
+    private $workDir;
+    private $script;
+    private $logFile;
+    private $debugFile;
+    private $pidFile;
+    private $highlightDir;
+    private $ffmpegPath;
+    private $bashPath;
+
+    public function __construct()
+    {
+        $this->os = strtoupper(substr(PHP_OS, 0, 3));
+        $this->isWindows = $this->os === 'WIN';
+
+        if ($this->isWindows) {
+            $cfg = config('stream.windows');
+        } else {
+            $cfg = config('stream.linux');
+        }
+
+        $this->workDir      = $cfg['work_dir'];
+        $this->script = $this->workDir . '/' . $cfg['script'];
+        $this->ffmpegPath   = $cfg['ffmpeg'];
+        $this->bashPath     = $cfg['bash'];
+        $this->highlightDir = $cfg['highlight'];
+
+        $this->logFile   = $this->isWindows
+            ? $this->workDir . '/ffmpeg_stream.log'
+            : '/tmp/ffmpeg_stream.log';
+
+        $this->debugFile = $this->isWindows
+            ? $this->workDir . '/laravel_exec_debug.log'
+            : '/tmp/laravel_exec_debug.log';
+
+        $this->pidFile = $this->isWindows
+            ? $this->workDir . '/ffmpeg_pid.txt'
+            : '/tmp/ffmpeg_pid.txt';
+    }
+
+
 
     /**
-     * Start the FFmpeg stream process via shell command.
+     * Start FFmpeg stream process.
      */
     public function start()
     {
-        $workDir   = $this->workDir;
-        $script    = $this->script;
-        $logFile   = $this->logFile;
-        $debugFile = $this->debugFile;
+        $this->logDebug("=== START CALLED ===");
 
-        // Log: start called
-        file_put_contents($debugFile, "Start called at " . now() . "\n", FILE_APPEND);
+        if ($this->isWindows) {
+            // Check if ffmpeg.exe already running
+            $checkCmd = 'tasklist | findstr /I "ffmpeg.exe"';
+            $output = shell_exec($checkCmd);
 
-        // --- Check if ffmpeg is already running ---
-        $pid = trim(shell_exec("pgrep -x ffmpeg"));
-        $isRunning = ($pid !== '' && file_exists("/proc/$pid"));
+            if (!empty($output)) {
+                $this->logDebug("FFmpeg already running on Windows.");
+                return response()->json(['status' => 'already_running']);
+            }
 
-        file_put_contents(
-            $debugFile,
-            "Checked PID: $pid | Exists in /proc? " . ($isRunning ? 'yes' : 'no') . "\n",
-            FILE_APPEND
-        );
+            // Run the .bat file detached
+            $cmd = "cd /d \"{$this->workDir}\" && start \"FFmpeg Stream\" /B \"{$this->script}\"";
+            pclose(popen("start /B cmd /C \"$cmd\"", "r"));
+        } else {
+            // Linux version
+            $pid = trim(shell_exec("pgrep -x ffmpeg"));
+            if ($pid !== '') {
+                $this->logDebug("FFmpeg already running on Linux, PID=$pid");
+                return response()->json(['status' => 'already_running']);
+            }
 
-        // --- Already running ---
-        if ($isRunning) {
-            file_put_contents($debugFile, "Already running, PID=$pid\n", FILE_APPEND);
-            return response()->json(['status' => 'already_running']);
+            @chmod($this->script, 0755);
+            $cmd = "cd {$this->workDir} && nohup {$this->bashPath} {$this->script} > {$this->logFile} 2>&1 & echo $!";
+            exec($cmd, $output, $returnCode);
+            $pid = $output[0] ?? null;
+            file_put_contents($this->pidFile, $pid);
         }
 
-        // --- Ensure script executable ---
-        @chmod($script, 0755);
+        $this->logDebug("Start command executed successfully.");
 
-        // --- Command: run transcode.sh with nohup ---
-        $cmd = "cd {$workDir} && nohup /usr/bin/bash {$script} > {$logFile} 2>&1 & echo $!";
-
-        exec($cmd, $output, $returnCode);
-
-        file_put_contents(
-            $debugFile,
-            "Executed: $cmd\nOutput: " . implode("\n", $output) . "\nReturn code: $returnCode\n\n",
-            FILE_APPEND
-        );
-
-        // --- Return response ---
-        return response()->json([
-            'status' => $returnCode === 0 ? 'started' : 'error',
-            'pid'    => $output[0] ?? null,
-        ]);
+        return response()->json(['status' => 'started']);
     }
 
     /**
@@ -70,63 +96,75 @@ class StreamControlController extends Controller
      */
     public function stop()
     {
-        // --- If PID file exists, stop that specific process ---
-        if (file_exists($this->pidFile)) {
-            $pid = trim(file_get_contents($this->pidFile));
-            shell_exec("kill $pid");
-            unlink($this->pidFile);
+        $this->logDebug("=== STOP CALLED ===");
 
-            return response()->json([
-                'status' => 'stopped',
-                'pid'    => $pid,
-            ]);
+        if ($this->isWindows) {
+            // Kill ffmpeg.exe on Windows
+            shell_exec('taskkill /F /IM ffmpeg.exe >nul 2>&1');
+        } else {
+            // Kill ffmpeg on Linux
+            if (file_exists($this->pidFile)) {
+                $pid = trim(file_get_contents($this->pidFile));
+                shell_exec("kill $pid");
+                unlink($this->pidFile);
+            } else {
+                shell_exec("pkill -f 'ffmpeg -loglevel info -rtsp_transport tcp'");
+            }
         }
-
-        // --- Fallback: kill any ffmpeg with matching arguments ---
-        shell_exec("pkill -f 'ffmpeg -loglevel info -rtsp_transport tcp'");
 
         return response()->json(['status' => 'stopped']);
     }
 
     /**
-     * Check whether FFmpeg is currently running.
+     * Check if FFmpeg is running.
      */
     public function status()
     {
-        $isRunning = trim(shell_exec("pgrep -f 'ffmpeg -loglevel info -rtsp_transport tcp'"));
+        if ($this->isWindows) {
+            $output = shell_exec('tasklist | findstr /I "ffmpeg.exe"');
+            $isRunning = !empty($output);
+        } else {
+            $pid = trim(shell_exec("pgrep -f 'ffmpeg -loglevel info -rtsp_transport tcp'"));
+            $isRunning = $pid !== '';
+        }
+
+        return response()->json(['status' => $isRunning ? 'running' : 'stopped']);
+    }
+
+    /**
+     * Record a 15-second highlight clip.
+     */
+    public function highlight()
+    {
+        $this->logDebug("=== HIGHLIGHT CALLED ===");
+
+        if (!file_exists($this->highlightDir)) {
+            mkdir($this->highlightDir, 0775, true);
+        }
+
+        $timestamp = now()->format('Y-m-d_H-i-s');
+        $filePath = "{$this->highlightDir}/highlight_{$timestamp}.mp4";
+
+        $localRtsp = 'rtsp://127.0.0.1:8554/padel_live';
+
+        if ($this->isWindows) {
+            $cmd = "\"{$this->ffmpegPath}\" -rtsp_transport tcp -i \"{$localRtsp}\" -t 15 -c copy \"{$filePath}\" > \"{$this->workDir}/ffmpeg_highlight.log\" 2>&1";
+            pclose(popen("start /B cmd /C \"$cmd\"", "r"));
+        } else {
+            $cmd = "{$this->ffmpegPath} -y -rtsp_transport tcp -i '{$localRtsp}' -t 15 -c copy '{$filePath}' > /tmp/ffmpeg_highlight.log 2>&1 &";
+            shell_exec($cmd);
+        }
+
+        $this->logDebug("Highlight CMD: $cmd");
 
         return response()->json([
-            'status' => $isRunning !== '' ? 'running' : 'stopped',
+            'status' => 'highlight_started',
+            'file'   => $filePath,
         ]);
     }
 
-    public function highlight()
-{
-    $highlightDir = '/home/code/Documents/mediamtx_v1.15.3_linux_amd64/highlight';
-    $timestamp = now()->format('Y-m-d_H-i-s');
-    $filePath = "{$highlightDir}/highlight_{$timestamp}.mp4";
-
-    // ensure highlight dir exists
-    if (!file_exists($highlightDir)) {
-        mkdir($highlightDir, 0775, true);
+    private function logDebug($text)
+    {
+        file_put_contents($this->debugFile, '[' . now() . "] $text\n", FILE_APPEND);
     }
-
-    // connect to MediaMTX (not the camera directly)
-    $localRtsp = 'rtsp://127.0.0.1:8554/padel_live';
-
-    // record 15 seconds from current stream
-    $cmd = "/usr/bin/ffmpeg -y -rtsp_transport tcp -i '{$localRtsp}' -t 15 -c copy '{$filePath}' > /tmp/ffmpeg_highlight.log 2>&1 &";
-
-    shell_exec($cmd);
-
-    // optional: log the command for debugging
-    file_put_contents('/tmp/laravel_exec_debug.log', "Highlight CMD: $cmd\n", FILE_APPEND);
-
-    return response()->json([
-        'status' => 'highlight_started',
-        'file'   => $filePath,
-    ]);
-}
-
-
 }
